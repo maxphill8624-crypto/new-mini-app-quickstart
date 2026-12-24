@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lily leap</title>
+<meta name="claude:search" content="A one-button arcade game. A frog sits on a spinning lily pad; tap, click or press space to leap the way it faces and land on the next pad before the current one sinks. Chain bullseye landings and catch dragonflies for bonus points. Bright illustrated teal pond seen from above. Also: frog jumping game, endless hopper, timing game.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@700;800&family=Titan+One&display=swap">
+<style>
+:root{color-scheme:light;--ink:#0b3b40;--pink:#ff4f87;--cream:#fffbe6}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden;background:#17868c}
+body{font:700 17px/1.45 Nunito,system-ui,sans-serif;color:var(--cream);-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:pointer}
+h1,h2,button,#score{font-family:"Titan One",Nunito,system-ui,sans-serif;font-weight:400}
+h1,h2,p{margin:0}
+#score{position:fixed;top:14px;left:0;right:0;text-align:center;font-size:56px;line-height:1;pointer-events:none;text-shadow:0 4px 0 #0b5a60}
+#best{position:fixed;top:20px;left:18px;pointer-events:none}
+#mute{position:fixed;top:12px;right:12px;min-width:44px;min-height:44px;padding:0 14px;border:0;border-radius:22px;background:#0b5a60;color:var(--cream);font:800 15px Nunito,system-ui,sans-serif;cursor:pointer}
+section{position:fixed;inset:0;padding:64px 20px 32px;display:flex;flex-direction:column;align-items:center;text-align:center;pointer-events:none}
+section[hidden]{display:none}
+section button{pointer-events:auto;min-height:60px;padding:0 40px;border:0;border-radius:30px;background:var(--pink);color:#fff;font-size:26px;cursor:pointer;box-shadow:0 6px 0 #b8265a}
+section button:active{transform:translateY(4px);box-shadow:0 2px 0 #b8265a}
+button:focus-visible{outline:4px solid var(--cream);outline-offset:3px}
+#start{justify-content:space-between}
+h1{font-size:clamp(44px,11vmin,76px);line-height:1.05;text-shadow:0 5px 0 #0b5a60}
+#start p{margin-top:8px;max-width:21em;padding:6px 14px;border-radius:14px;background:#0b5a60}
+#over{justify-content:center}
+#over div{width:min(340px,100%);padding:28px 24px 32px;border-radius:28px;background:var(--cream);color:var(--ink);box-shadow:0 8px 0 #0b5a60}
+h2{font-size:34px;line-height:1.1}
+#final{font:400 84px/1.1 "Titan One",Nunito,sans-serif;color:#1f7a3d}
+#note{margin-bottom:20px}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Pond with a frog on a spinning lily pad. Press space to leap."></canvas>
+<div id="score" hidden>0</div>
+<div id="best"></div>
+<section id="start">
+  <div><h1>Lily leap</h1><p>Tap to leap the way the frog is facing. Don't wait too long: pads sink!</p></div>
+  <button id="play">Play</button>
+</section>
+<section id="over" hidden>
+  <div role="status"><h2 id="why">Splash!</h2><p id="final">0</p><p id="note"></p><button id="again">Leap again</button></div>
+</section>
+<button id="mute" aria-pressed="false">Sound on</button>
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('c'), g = cv.getContext('2d');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const TAU = Math.PI * 2, RANGE = 300, SPEED = 620;
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+let W, H, S, T = 0, camY = 0, last = 0;
+let mode = 'start', pads, frog, score, streak, bits, texts, overAt = 0;
+let best = 0, muted = false;
+try { best = +localStorage.getItem('lily-best') || 0; muted = localStorage.getItem('lily-mute') === '1'; } catch {}
+
+/* ---------- sound ---------- */
+let ac;
+function tone(f, to, len, type = 'sine', vol = .16, wait = 0) {
+  if (muted) return;
+  try {
+    ac ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (ac.state === 'suspended') ac.resume().catch(() => {});
+    const o = ac.createOscillator(), v = ac.createGain(), t = ac.currentTime + wait;
+    o.type = type;
+    o.frequency.setValueAtTime(f, t);
+    o.frequency.exponentialRampToValueAtTime(to, t + len);
+    v.gain.setValueAtTime(vol, t);
+    v.gain.exponentialRampToValueAtTime(.001, t + len);
+    o.connect(v).connect(ac.destination);
+    o.start(t); o.stop(t + len);
+  } catch {}
+}
+
+/* ---------- world ---------- */
+// Pads get smaller, spin faster, sink sooner and start drifting as n grows.
+function makePad(n) {
+  const p = pads[n - 1], hard = clamp(n / 45, 0, 1);
+  const r = 46 - 16 * hard;
+  let x = 0, y = 0;
+  if (p) {
+    y = p.y - rand(125, 170);
+    x = clamp(p.bx + rand(-115, 115), -135, 135);
+  }
+  const drift = n > 12 && Math.random() < .4 ? rand(20, 40) : 0;
+  const pad = { n, bx: x, x, y, r, drift, ph: rand(0, TAU), look: rand(0, TAU),
+    spin: (n % 2 ? -1 : 1) * (1.9 + 1.1 * hard), life: 1, hold: 6.5 - 3.3 * hard, gone: 0, bob: 0,
+    lotus: Math.random() < .35 };
+  if (p && n > 2 && Math.random() < .3)
+    pad.fly = { x: (p.x + x) / 2 + rand(-14, 14), y: (p.y + y) / 2, ph: rand(0, TAU) };
+  return pad;
+}
+function reset() {
+  pads = []; pads.push(makePad(0));
+  frog = { pad: 0, x: 0, y: 0, a: -Math.PI / 2 - 1.1, air: 0, gone: 0, sx: 0, sy: 0 };
+  score = 0; streak = 0; bits = []; texts = []; camY = 0;
+  fill(); hud();
+}
+function fill() { while (pads.at(-1).y > camY - H / S - 200) pads.push(makePad(pads.length)); }
+function hud() {
+  $('score').textContent = score;
+  $('best').textContent = best ? 'Best ' + best : '';
+}
+function begin() {
+  reset(); mode = 'play';
+  $('start').hidden = $('over').hidden = true; $('score').hidden = false;
+  document.activeElement?.blur();
+  tone(330, 660, .15, 'triangle');
+}
+function leap() {
+  if (mode !== 'play' || frog.air) return;
+  frog.air = 1; frog.sx = frog.x; frog.sy = frog.y;
+  const p = pads[frog.pad]; p.gone = .001; p.bob = 1;
+  ring(p.x, p.y, p.r);
+  tone(240, 620, .16, 'triangle', .2);
+}
+function land(p, miss) {
+  const gain = p.n - frog.pad, bull = miss < Math.max(9, p.r * .27);
+  for (const q of pads) if (q.n < p.n && !q.gone) q.gone = .001;
+  streak = bull ? Math.min(streak + 1, 5) : 0;
+  score += gain + streak;
+  if (bull) say(p.x, p.y - 44, streak > 1 ? `Bullseye ×${streak}` : 'Bullseye');
+  else if (gain > 1) say(p.x, p.y - 44, 'Pad skipped');
+  frog.pad = p.n; frog.air = 0; p.bob = 1;
+  ring(p.x, p.y, p.r);
+  const f = [392, 440, 523, 587, 659, 784][streak];
+  tone(f, f, .18, 'triangle', .2); if (bull) tone(f * 1.5, f * 1.5, .22, 'sine', .12, .07);
+  hud(); fill();
+}
+function splash(why) {
+  mode = 'over'; overAt = performance.now(); frog.gone = .001; frog.air = 0;
+  for (let i = 0; i < (calm.matches ? 0 : 22); i++) {
+    const a = rand(0, TAU), v = rand(40, 190);
+    bits.push({ x: frog.x, y: frog.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: 0, r: rand(3, 8) });
+  }
+  ring(frog.x, frog.y, 24); ring(frog.x, frog.y, 6);
+  tone(420, 70, .4, 'sine', .3);
+  const record = score > best;
+  if (record) { best = score; try { localStorage.setItem('lily-best', best); } catch {} }
+  setTimeout(() => {
+    if (mode !== 'over') return;
+    $('why').textContent = why; $('final').textContent = score;
+    $('note').textContent = record ? 'New best!' : `Best ${best}`;
+    $('over').hidden = false; $('score').hidden = true; hud();
+  }, 550);
+}
+const ring = (x, y, r) => bits.push({ ring: 1, x, y, r, t: 0 });
+const say = (x, y, s) => texts.push({ x: clamp(x, -120, 120), y, s, t: 0 });
+
+function step(dt) {
+  T += dt;
+  for (const p of pads) {
+    if (p.drift) p.x = p.bx + Math.sin(T * 1.1 + p.ph) * p.drift;
+    if (p.gone) p.gone += dt * 2.2;
+    p.bob = Math.max(0, p.bob - dt * 4);
+  }
+  for (const b of bits) { b.t += dt * 1.6; if (!b.ring) { b.x += b.vx * dt; b.y += b.vy * dt; } }
+  bits = bits.filter(b => b.t < 1);
+  for (const t of texts) t.t += dt;
+  texts = texts.filter(t => t.t < 1);
+  if (frog.gone) frog.gone += dt * 2;
+
+  if (mode !== 'over') {
+    const p = pads[frog.pad];
+    if (!frog.air) {
+      frog.a += p.spin * dt; p.look += p.spin * dt;
+      const k = 1 - Math.exp(-dt * 14);           // slide to the pad's middle after landing
+      frog.x += (p.x - frog.x) * k; frog.y += (p.y - frog.y) * k;
+      if (mode === 'play' && p.n) {
+        p.life -= dt / p.hold;
+        if (p.life <= 0) { p.gone = .001; splash('Your pad sank!'); }
+      }
+    } else fly(dt);
+  }
+  camY += (pads[frog.pad].y - camY) * (1 - Math.exp(-dt * 6));
+}
+function fly(dt) {
+  const vx = Math.cos(frog.a), vy = Math.sin(frog.a);
+  // 2-unit substeps so the closest approach to each pad is measured accurately
+  for (let d = SPEED * dt; d > 0; d -= 2) {
+    const m = Math.min(2, d);
+    frog.x += vx * m; frog.y += vy * m;
+    for (const p of pads) {
+      if (p.n <= frog.pad || p.gone) continue;
+      const dx = p.x - frog.x, dy = p.y - frog.y, q = Math.hypot(dx, dy);
+      if (p.fly && Math.hypot(p.fly.x - frog.x, p.fly.y - frog.y) < 24) {
+        say(p.fly.x, p.fly.y, '+3'); p.fly = null; score += 3; hud();
+        tone(880, 1320, .12, 'square', .06);
+      }
+      if (q < p.r + 7 && dx * vx + dy * vy <= 0) return land(p, q);
+    }
+    if (Math.hypot(frog.x - frog.sx, frog.y - frog.sy) > RANGE) return splash('Splash!');
+  }
+}
+
+/* ---------- drawing ---------- */
+const disc = (x, y, r, c) => { g.fillStyle = c; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); };
+const oval = (x, y, a, b, rot, c) => { g.fillStyle = c; g.beginPath(); g.ellipse(x, y, a, b, rot, 0, TAU); g.fill(); };
+const hash = n => { const v = Math.sin(n * 127.1) * 43758.5; return v - Math.floor(v); };
+const at = (x, y, rot, k, f) => { g.save(); g.translate(x, y); g.rotate(rot); g.scale(k, k); f(); g.restore(); };
+
+function leaf(r) { // lily pad outline with its notch
+  g.beginPath(); g.moveTo(r * .12, 0); g.arc(0, 0, r, .24, TAU - .24); g.closePath();
+}
+function lotus() {
+  for (const [n, len, c] of [[8, 17, '#ff7da6'], [6, 12, '#ffb3ca']])
+    for (let i = 0; i < n; i++) {
+      const a = i / n * TAU + n;
+      oval(Math.cos(a) * len * .6, Math.sin(a) * len * .6, len * .62, len * .3, a, c);
+    }
+  disc(0, 0, 4.5, '#ffd84a');
+}
+function drawPad(p) {
+  const sink = clamp(p.gone, 0, 1); if (sink >= 1) return;
+  const low = p.n === frog.pad && !p.gone ? 1 - p.life : 0;
+  const k = (1 - sink * .35) * (1 - p.bob * .07) * (1 - low * .1);
+  g.globalAlpha = 1 - sink;
+  at(p.x + 7, p.y + 10, p.look, k, () => { leaf(p.r); g.fillStyle = 'rgba(4,62,70,.38)'; g.fill(); });
+  at(p.x, p.y, p.look, k, () => {
+    leaf(p.r); g.fillStyle = '#3f9e3c'; g.fill();
+    leaf(p.r * .9); g.fillStyle = '#62bf4a'; g.fill();
+    g.strokeStyle = '#8bd866'; g.lineWidth = 2; g.lineCap = 'round'; g.beginPath();
+    for (let i = 1; i < 9; i++) {
+      const a = i / 9 * TAU; g.moveTo(Math.cos(a) * 6, Math.sin(a) * 6);
+      g.lineTo(Math.cos(a) * p.r * .76, Math.sin(a) * p.r * .76);
+    }
+    g.stroke();
+    if (p.lotus) at(-p.r * .8, p.r * .42, 0, .85, lotus);
+  });
+  if (low > 0) { // water closing in, and how much time is left
+    g.strokeStyle = low > .65 ? '#ff4f87' : '#fffbe6'; g.lineWidth = 5; g.lineCap = 'round';
+    g.beginPath(); g.arc(p.x, p.y, p.r + 9, -Math.PI / 2, -Math.PI / 2 + TAU * p.life); g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+function drawFrog() {
+  const f = frog; let up = 0;
+  if (f.air) up = Math.sin(clamp(Math.hypot(f.x - f.sx, f.y - f.sy) / 190, .05, .95) * Math.PI);
+  const k = (1 + up * .4) * (f.gone ? Math.max(0, 1 - f.gone) : 1); if (k <= 0) return;
+  const st = f.air ? 1 : 0;
+  oval(f.x + 5 + up * 14, f.y + 7 + up * 24, 19, 15, f.a, 'rgba(4,50,40,.35)');
+  at(f.x, f.y, f.a, k, () => {
+    g.lineCap = g.lineJoin = 'round';
+    for (const s of [-1, 1]) {
+      g.strokeStyle = '#d98a00'; g.lineWidth = 7; g.beginPath();        // back legs
+      if (st) { g.moveTo(-9, 9 * s); g.lineTo(-22, 13 * s); g.lineTo(-35, 9 * s); }
+      else { g.moveTo(-8, 9 * s); g.lineTo(1, 20 * s); g.lineTo(-14, 21 * s); }
+      g.stroke();
+      g.lineWidth = 5; g.beginPath(); g.moveTo(8, 10 * s);              // front legs
+      g.lineTo(st ? 24 : 17, (st ? 14 : 18) * s); g.stroke();
+      disc(st ? 25 : 18, (st ? 14 : 18) * s, 4, '#ffc53d');
+      disc(st ? -36 : -15, (st ? 9 : 21) * s, 5, '#ffc53d');
+    }
+    oval(0, 0, 20, 14.5, 0, '#e89a00');
+    oval(1, -1, 18, 12.5, 0, '#ffc02e');
+    oval(-6, 0, 9, 3, 0, '#ffdc7a');
+    for (const s of [-1, 1]) {
+      disc(11, 9 * s, 6.5, '#ffc02e'); disc(12, 9.5 * s, 4.8, '#fff');
+      disc(13.8, 9.5 * s, 2.7, '#12333a');
+      disc(16, 4.5 * s, 1, '#a86400');
+    }
+  });
+}
+function drawFly(f) {
+  const x = f.x, y = f.y + Math.sin(T * 3 + f.ph) * 4, w = calm.matches ? 1 : .75 + .25 * Math.sin(T * 40);
+  at(x, y, -.6, 1.15, () => {
+    for (const s of [-1, 1]) {
+      oval(4, 9 * s * w, 4, 10, .25 * s, 'rgba(255,255,255,.85)');
+      oval(-3, 8 * s * w, 3.5, 9, -.25 * s, 'rgba(215,245,255,.85)');
+    }
+    oval(-6, 0, 13, 2.4, 0, '#ff4f87'); disc(5, 0, 4, '#ff4f87'); disc(10, 0, 3.4, '#7b1140');
+  });
+}
+function drawWater(top, bottom, side) {
+  // light patches, fish and floating plants are seeded by row, so they scroll with the pond
+  for (let i = Math.floor(top / 90) - 1; i <= bottom / 90 + 1; i++) {
+    for (let j = 0; j < 3; j++) {
+      const h = hash(i * 3 + j);
+      oval((h * 2 - 1) * side + Math.sin(T * .4 + h * 9) * 10, i * 90 + hash(i + j * 7) * 90,
+        40 + h * 60, 9 + h * 8, -.15, 'rgba(140,232,220,.17)');
+    }
+    const h = hash(i * 5.3);
+    if (h < .33) {
+      const dir = h < .16 ? 1 : -1, span = side * 2 + 160;
+      const x = dir * ((((T * 26 + h * 4000) % span) + span) % span - span / 2);
+      at(x, i * 90 + Math.sin(T + i) * 14, dir > 0 ? 0 : Math.PI, 1, () => {
+        g.globalAlpha = .85;
+        const w = Math.sin(T * 5 + i) * 5;
+        g.fillStyle = '#ff8a4c'; g.beginPath(); g.moveTo(-16, 0); g.lineTo(-34, -9 + w); g.lineTo(-30, w); g.lineTo(-34, 9 + w); g.fill();
+        oval(0, 0, 22, 8, 0, '#ff8a4c'); oval(4, -2, 9, 4, 0, '#fff0dc');
+        g.globalAlpha = 1;
+      });
+    }
+    if (side > 260) for (const s of [-1, 1]) { // banks on wide screens
+      const q = hash(i * 9 + s), x = s * (265 + q * (side - 235)), y = i * 90 + q * 50, r = 24 + q * 34;
+      at(x + 6, y + 9, q * 9, 1, () => { leaf(r); g.fillStyle = 'rgba(4,62,70,.3)'; g.fill(); });
+      at(x, y, q * 9, 1, () => { leaf(r); g.fillStyle = '#23866a'; g.fill(); leaf(r * .88); g.fillStyle = '#2f9a72'; g.fill(); });
+      if (q > .55) at(x, y, q * 5, 1.3, lotus);
+    }
+  }
+}
+function draw() {
+  const sky = g.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#27a3a0'); sky.addColorStop(1, '#11717c');
+  g.setTransform(DPR, 0, 0, DPR, 0, 0); g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  const oy = H * .68;
+  g.translate(W / 2, oy); g.scale(S, S); g.translate(0, -camY);
+  drawWater(camY - oy / S, camY + (H - oy) / S, W / 2 / S);
+  for (const b of bits) if (b.ring) {
+    g.strokeStyle = `rgba(225,255,250,${.6 * (1 - b.t)})`; g.lineWidth = 3;
+    g.beginPath(); g.arc(b.x, b.y, b.r + b.t * 38, 0, TAU); g.stroke();
+  }
+  for (const p of pads) if (p.n >= frog.pad - 4 && (mode !== 'start' || p.n < 2)) drawPad(p);
+  if (!frog.air && mode !== 'over') { // aiming dots: long at first, shorter as you get going
+    const n = frog.pad < 6 ? 7 : 3;
+    for (let i = 0; i < n; i++) {
+      const d = 38 + i * 17;
+      disc(frog.x + Math.cos(frog.a) * d, frog.y + Math.sin(frog.a) * d, 4 - i * .35, `rgba(255,251,230,${.95 - i * .1})`);
+    }
+  }
+  for (const p of pads) if (p.fly && p.n > frog.pad && mode !== 'start') drawFly(p.fly);
+  drawFrog();
+  for (const b of bits) if (!b.ring) disc(b.x, b.y, b.r * (1 - b.t), '#dffaf5');
+  g.textAlign = 'center'; g.font = '22px "Titan One",Nunito,sans-serif'; g.lineJoin = 'round';
+  for (const t of texts) {
+    g.globalAlpha = Math.min(1, (1 - t.t) * 3); g.lineWidth = 6; g.strokeStyle = '#0b5a60'; g.fillStyle = '#fffbe6';
+    g.strokeText(t.s, t.x, t.y - t.t * 26); g.fillText(t.s, t.x, t.y - t.t * 26);
+  }
+  g.globalAlpha = 1;
+}
+
+/* ---------- input and loop ---------- */
+let DPR = 1;
+function size() {
+  W = innerWidth || 360; H = innerHeight || 640; DPR = Math.min(devicePixelRatio || 1, 2);
+  S = Math.min(W / 390, H / 560, 1.5);
+  cv.width = W * DPR; cv.height = H * DPR;
+  if (pads) fill();
+}
+function act() {
+  if (mode === 'play') leap();
+  else if (mode === 'start') begin();
+  else if (!$('over').hidden && performance.now() - overAt > 800) begin();
+}
+function sound() { $('mute').textContent = muted ? 'Sound off' : 'Sound on'; $('mute').setAttribute('aria-pressed', muted); }
+cv.addEventListener('pointerdown', e => { e.preventDefault(); act(); });
+$('play').onclick = $('again').onclick = begin;
+$('mute').onclick = () => { muted = !muted; sound(); try { localStorage.setItem('lily-mute', muted ? '1' : '0'); } catch {} };
+addEventListener('keydown', e => {
+  if (e.target.id === 'mute' || !['Space', 'Enter', 'ArrowUp'].includes(e.code)) return;
+  e.preventDefault(); if (!e.repeat) act();
+});
+addEventListener('resize', size);
+function frame(now) {
+  step(Math.min((now - last) / 1000 || 0, .033)); last = now;
+  draw(); requestAnimationFrame(frame);
+}
+size(); reset(); sound(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
